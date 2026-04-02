@@ -73,6 +73,7 @@
 #include <ui/GraphicBuffer.h>
 #include <ui/HdrRenderTypeUtils.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -113,6 +114,10 @@ namespace renderengine {
 namespace skia {
 
 namespace {
+
+using namespace std::chrono_literals;
+static constexpr std::chrono::nanoseconds kBlurCacheTimeout = 100ms;
+static constexpr std::size_t kMaxBlurCacheSize = 50;
 
 static inline SkRect getSkRect(const android::FloatRect& rect) {
     return SkRect::MakeLTRB(rect.left, rect.top, rect.right, rect.bottom);
@@ -398,6 +403,7 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
     // Backend-specific way to switch to protected context
     if (useProtectedContextImpl(
             useProtectedContext ? GrProtected::kYes : GrProtected::kNo)) {
+        mPersistentBlurCache.clear();
         mInProtectedContext = useProtectedContext;
         SFTRACE_INT("RE inProtectedContext", mInProtectedContext);
         // given that we are sharing the same thread between two contexts we need to
@@ -414,6 +420,22 @@ SkiaGpuContext* SkiaRenderEngine::getActiveContext() {
 
 SkiaRenderEngine::CacheManagementPolicy SkiaRenderEngine::activeContextCachePolicy() const {
     return mInProtectedContext ? mProtectedCachePolicy : mUnprotectedCachePolicy;
+}
+
+bool SkiaRenderEngine::isBlurCacheValid(const BlurCacheKey& key, const SkRect& blurRect,
+                                        const nsecs_t currentTime,
+                                        const nsecs_t targetIntervalNs) const {
+    auto itPersistentCache = mPersistentBlurCache.find(key);
+    if (itPersistentCache == mPersistentBlurCache.end()) {
+        return false;
+    }
+    if (itPersistentCache->second.blurRect != blurRect) {
+        return false;
+    }
+    if ((currentTime - itPersistentCache->second.lastUpdateTimestamp) >= targetIntervalNs) {
+        return false;
+    }
+    return true;
 }
 
 static float toDegrees(uint32_t transform) {
@@ -600,6 +622,14 @@ void SkiaRenderEngine::cleanupPostRender() {
     SFTRACE_CALL();
     std::lock_guard<std::mutex> lock(mRenderingMutex);
     mTextureCleanupMgr.cleanup();
+
+    if (FlagManager::getInstance().lower_blur_fps()) {
+        nsecs_t currentTime = systemTime(CLOCK_MONOTONIC);
+        // Remove stale entries that have exceeded the timeout threshold.
+        std::erase_if(mPersistentBlurCache, [&](const auto& entry) {
+            return currentTime - entry.second.lastUpdateTimestamp > kBlurCacheTimeout.count();
+        });
+    }
 
     // Check each context's cache management policy, cleaning up any cached resources that have not
     // been used after a certain amount of time. The duration is chosen based upon how long we
@@ -987,7 +1017,9 @@ void SkiaRenderEngine::drawLayersInternal(
     SkCanvas* canvas = dstCanvas;
     SkiaCapture::OffscreenState offscreenCaptureState;
     const LayerSettings* blurCompositionLayer = nullptr;
-    if (mBlurFilter) {
+
+    bool canBlur = mBlurFilter != nullptr;
+    if (canBlur) {
         bool requiresCompositionLayer = false;
         bool hasBlur = false;
         for (const auto& layer : layers) {
@@ -1014,8 +1046,14 @@ void SkiaRenderEngine::drawLayersInternal(
                 if (!mCompositionLayerSurface ||
                     mCompositionLayerSurface->imageInfo() != dstSurface->imageInfo() ||
                     mCompositionLayerSurface->recordingContext() !=
-                            dstSurface->recordingContext()) {
+                            dstSurface->recordingContext() ||
+                    mCompositionLayerSurface->recorder() != dstSurface->recorder()) {
                     mCompositionLayerSurface = dstSurface->makeSurface(dstSurface->imageInfo());
+                }
+                if (!mCompositionLayerSurface) {
+                    canBlur = false;
+                    hasBlur = false;
+                    break;
                 }
                 // Switching away from this layer below does not restore its canvas, so drop
                 // what the previous frame left on it.
@@ -1053,6 +1091,9 @@ void SkiaRenderEngine::drawLayersInternal(
     if (kPrintLayerSettings) {
         logSettings(display);
     }
+
+    nsecs_t currentTime = systemTime(CLOCK_MONOTONIC);
+
     for (const auto& layer : layers) {
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
@@ -1113,7 +1154,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 getBoundsAndClip(layer.geometry.boundaries, layer.geometry.roundedCornersCrop,
                                  layer.geometry.roundedCornersRadii);
 
-        if (mBlurFilter && layerSamplesBehind(layer, ctModifiesAlpha)) {
+        if (canBlur && layerSamplesBehind(layer, ctModifiesAlpha)) {
             // rect to be blurred in the coordinate space of blurInput
             SkRect blurRect = canvas->getTotalMatrix().mapRect(bounds.rect());
 
@@ -1163,7 +1204,8 @@ void SkiaRenderEngine::drawLayersInternal(
                         if (!mBlurInputCopySurface ||
                             mBlurInputCopySurface->imageInfo() != activeSurface->imageInfo() ||
                             mBlurInputCopySurface->recordingContext() !=
-                                    activeSurface->recordingContext()) {
+                                    activeSurface->recordingContext() ||
+                            mBlurInputCopySurface->recorder() != activeSurface->recorder()) {
                             mBlurInputCopySurface =
                                     activeSurface->makeSurface(activeSurface->imageInfo());
                         }
@@ -1183,16 +1225,39 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                 }
 
-                sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
+                // Keep protected images in their owning context. Only an explicitly throttled
+                // layer can reuse an unprotected image across frames.
+                const bool cacheBlur = !mInProtectedContext && layer.blurThrottlingTargetFps > 0 &&
+                        FlagManager::getInstance().lower_blur_fps();
+                const auto generateBlurredImage = [&](uint32_t radius) -> sk_sp<SkImage> {
+                    if (!cacheBlur) {
+                        return mBlurFilter->generateTemporaryImage(context, display, radius,
+                                                                  blurInput, blurRect);
+                    }
+                    const nsecs_t interval = 1'000'000'000LL /
+                            std::max<int32_t>(30, layer.blurThrottlingTargetFps);
+                    const BlurCacheKey key{display.namePlusId, layer.uniqueLayerId, radius};
+                    if (isBlurCacheValid(key, blurRect, currentTime, interval)) {
+                        return mPersistentBlurCache.find(key)->second.image;
+                    }
+                    auto image = mBlurFilter->generateTemporaryImage(context, display, radius,
+                                                                     blurInput, blurRect);
+                    // The filter's temporary image expires on the next filter invocation.
+                    if (image && (mPersistentBlurCache.contains(key) ||
+                                  mPersistentBlurCache.size() < kMaxBlurCacheSize)) {
+                        if (auto surface = context->createRenderTarget(image->imageInfo())) {
+                            surface->getCanvas()->drawImage(image, 0, 0);
+                            if (auto snapshot = surface->makeImageSnapshot()) {
+                                mPersistentBlurCache[key] = {currentTime, snapshot, blurRect};
+                            }
+                        }
+                    }
+                    return image;
+                };
+                sk_sp<SkImage> temporaryBlurredImage = nullptr;
                 if (layer.backgroundBlurRadius > 0) {
                     SFTRACE_NAME("BackgroundBlur");
-                    // Result is only valid until the next call to generateTemporaryImage (for a
-                    // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
-                    // invocations have been made for a particular blurred SkImage.
-                    temporaryBlurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display,
-                                                                layer.backgroundBlurRadius,
-                                                                blurInput, blurRect);
+                    temporaryBlurredImage = generateBlurredImage(layer.backgroundBlurRadius);
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
@@ -1242,9 +1307,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         {
                             SFTRACE_NAME("BlurRegion");
-                            temporaryBlurredImage =
-                                    mBlurFilter->generateTemporaryImage(context, display, radius,
-                                                                        blurInput, blurRect);
+                            temporaryBlurredImage = generateBlurredImage(radius);
                         }
                         for (const BlurRegion& region : regions) {
                             drawRegion(temporaryBlurredImage, region);
