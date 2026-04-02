@@ -585,6 +585,8 @@ public:
                                                 const FloatRect& crop);
         Transaction& setBackgroundBlurRadius(const sp<SurfaceControl>& sc,
                                              int backgroundBlurRadius);
+        Transaction& setBlurThrottlingTargetFps(const sp<SurfaceControl>& sc,
+                                                int blurThrottlingTargetFps);
         Transaction& setBackgroundBlurScale(const sp<SurfaceControl>& sc,
                                              float backgroundBlurScale);
         Transaction& setBlurRegions(const sp<SurfaceControl>& sc,
