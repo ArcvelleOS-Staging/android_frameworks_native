@@ -1301,6 +1301,26 @@ TEST_F(OutputLayerWriteStateToHWCTest, previousSkipLayerSendsUpdatedDeviceCompos
                                  /*hasLutsProperties*/ false);
 }
 
+TEST_F(OutputLayerWriteStateToHWCTest, invalidTransformUsesIdentityForHwc) {
+    mLayerFEState.compositionType = Composition::DEVICE;
+    mOutputLayer.editState().forceClientComposition = true;
+    mOutputLayer.editState().hwc->stateOverridden = true;
+    mOutputLayer.editState().hwc->layerSkipped = true;
+    mOutputLayer.editState().hwc->hwcCompositionType = Composition::CLIENT;
+
+    mOutputLayer.editState().bufferTransform =
+            static_cast<Hwc2::Transform>(ui::Transform::ROT_INVALID);
+    expectGeometryCommonCalls(kDisplayFrame, kSourceCrop, static_cast<Hwc2::Transform>(0));
+    expectPerFrameCommonCalls(SimulateUnsupported::None, kDataspace, kOutputSpaceVisibleRegion,
+                              Region::INVALID_REGION);
+    expectSetHdrMetadataAndBufferCalls();
+    expectSetCompositionTypeCall(Composition::CLIENT);
+
+    mOutputLayer.writeStateToHWC(/*includeGeometry*/ true, /*skipLayer*/ false, 0,
+                                 /*zIsOverridden*/ false, /*isPeekingThrough*/ false,
+                                 /*hasLutsProperties*/ false);
+}
+
 TEST_F(OutputLayerWriteStateToHWCTest, previousSkipLayerSendsUpdatedClientCompositionInfo) {
     mLayerFEState.compositionType = Composition::DEVICE;
     mOutputLayer.editState().forceClientComposition = true;

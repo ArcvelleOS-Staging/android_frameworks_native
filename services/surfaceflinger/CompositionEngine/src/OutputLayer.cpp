@@ -790,9 +790,11 @@ void OutputLayer::writeOutputDependentGeometryStateToHWC(HWC2::Layer* hwcLayer,
               to_string(error).c_str(), static_cast<int32_t>(error));
     }
 
-    // Solid-color layers and overridden buffers should always use an identity transform.
+    // Non-orthogonal transforms are applied during client composition. ROT_INVALID
+    // is an internal sentinel, not a transform the composer HAL can accept.
     const auto bufferTransform = (requestedCompositionType != Composition::SOLID_COLOR &&
-                                  getState().overrideInfo.buffer == nullptr)
+                                  getState().overrideInfo.buffer == nullptr &&
+                                  !(outputDependentState.bufferTransform & ui::Transform::ROT_INVALID))
             ? outputDependentState.bufferTransform
             : static_cast<hal::Transform>(0);
     if (auto error = hwcLayer->setTransform(static_cast<hal::Transform>(bufferTransform));
