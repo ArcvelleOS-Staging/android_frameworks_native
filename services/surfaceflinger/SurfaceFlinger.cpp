@@ -1474,7 +1474,7 @@ bool SurfaceFlinger::shouldDeferDisplayModeChange(const sp<DisplayDevice>& displ
              mPendingDisplayPowerModeChanges.contains(display->getPhysicalId()));
 }
 
-void SurfaceFlinger::applyDeferredDisplayMode(PhysicalDisplayId displayId) {
+void SurfaceFlinger::applyDeferredDisplayMode(PhysicalDisplayId displayId, bool fromDoze) {
     if (!mDeferRefreshRateWhenOff) return;
 
     const auto display = getDisplayDeviceLocked(displayId);
@@ -1485,16 +1485,28 @@ void SurfaceFlinger::applyDeferredDisplayMode(PhysicalDisplayId displayId) {
     if (shouldDeferDisplayModeChange(display)) return;
 
     auto request = mDisplayModeController.getDesiredMode(displayId);
+    const bool hadDesiredMode = request.has_value();
     if (const auto deferred = mDeferredDisplayModes.get(displayId)) {
         request = std::move(deferred->get());
     }
     mDeferredDisplayModes.erase(displayId);
 
+    const auto activeMode = mDisplayModeController.getActiveMode(displayId);
     if (!request) {
         // HWC may have lost a mode accepted before suspend, without receiving another request.
-        request = display::DisplayModeRequest{
-                .mode = mDisplayModeController.getActiveMode(displayId)};
+        request = display::DisplayModeRequest{.mode = activeMode};
     }
+
+    // DOZE can keep the active mode. Only skip the forced resync if HWC agrees
+    // and no other power or mode transition needs to finish.
+    if (fromDoze && mPowerModeInProgressCount == 1 && !hadDesiredMode &&
+        !request->force && !request->emitEvent &&
+        !request->displaySynchronizationToken && request->mode == activeMode &&
+        !mDisplayModeController.getPendingMode(displayId) &&
+        getHwComposer().getActiveMode(displayId).value_opt() == activeMode.modePtr->getHwcId()) {
+        return;
+    }
+
     request->emitEvent = true;
     request->force = true;
 
@@ -6877,8 +6889,8 @@ void SurfaceFlinger::setPhysicalDisplayPowerMode(const sp<DisplayDevice>& displa
 }
 
 ftl::FinalizerStd SurfaceFlinger::makePowerModeAsyncFinalizer(PhysicalDisplayId displayId,
-                                                              hal::PowerMode mode) {
-    return ftl::Finalizer([this, displayId, mode]() FTL_FAKE_GUARD(kMainThreadContext) {
+                                                              hal::PowerMode mode, bool fromDoze) {
+    return ftl::Finalizer([this, displayId, mode, fromDoze]() FTL_FAKE_GUARD(kMainThreadContext) {
         mPowerModeChangeInProgress = true;
         if (displayId == mFrontInternalDisplayId) {
             mTimeStats->setPowerMode(mode);
@@ -6891,7 +6903,7 @@ ftl::FinalizerStd SurfaceFlinger::makePowerModeAsyncFinalizer(PhysicalDisplayId 
         ftl::FakeGuard guard(mStateLock);
         mPendingDisplayPowerModeChanges.erase(displayId);
         if (mode == hal::PowerMode::ON) {
-            applyDeferredDisplayMode(displayId);
+            applyDeferredDisplayMode(displayId, fromDoze);
         }
     });
 }
@@ -7038,8 +7050,9 @@ SurfaceFlinger::setPhysicalDisplayPowerModeAsync(const sp<DisplayDevice>& displa
         return {getHwComposer().setPowerMode(displayId, mode),
                 ftl::Finalizer([this, currentMode, displayId, mode, activeMode]()
                                        FTL_FAKE_GUARD(kMainThreadContext) {
-                                           const auto _ =
-                                                   makePowerModeAsyncFinalizer(displayId, mode);
+                                           const auto _ = makePowerModeAsyncFinalizer(
+                                                   displayId, mode,
+                                                   currentMode == hal::PowerMode::DOZE);
                                            if (currentMode == hal::PowerMode::DOZE_SUSPEND) {
                                                if (displayId == mFrontInternalDisplayId) {
                                                    ALOGI("Force repainting for DOZE_SUSPEND -> "

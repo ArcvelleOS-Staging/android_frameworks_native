@@ -762,7 +762,8 @@ private:
 
     void setDesiredMode(display::DisplayModeRequest) REQUIRES(mStateLock);
     bool shouldDeferDisplayModeChange(const sp<DisplayDevice>&) const REQUIRES(mStateLock);
-    void applyDeferredDisplayMode(PhysicalDisplayId) REQUIRES(mStateLock);
+    void applyDeferredDisplayMode(PhysicalDisplayId, bool fromDoze)
+            REQUIRES(mStateLock, kMainThreadContext);
 
     status_t setActiveModeFromBackdoor(const sp<display::DisplayToken>&, DisplayModeId, Fps minFps,
                                        Fps maxFps);
@@ -794,7 +795,8 @@ private:
     setPhysicalDisplayPowerModeAsync(const sp<DisplayDevice>& display, hal::PowerMode mode)
             EXCLUDES(mStateLock, mModeTransitionMutex) REQUIRES(kMainThreadContext);
     [[nodiscard]] ftl::FinalizerStd makePowerModeAsyncFinalizer(PhysicalDisplayId displayId,
-                                                                hal::PowerMode mode);
+                                                                hal::PowerMode mode,
+                                                                bool fromDoze = false);
     void setVirtualDisplayPowerMode(const sp<DisplayDevice>& display, hal::PowerMode mode)
             REQUIRES(kMainThreadContext);
 
