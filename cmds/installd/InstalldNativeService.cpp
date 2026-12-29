@@ -592,6 +592,9 @@ static bool recoverRestoredData(const std::string& base) {
 }
 
 static void recoverInterruptedSwap(const std::string& base) {
+    static const std::string flavor = android::base::GetProperty("ro.aospa.build.flavor", "");
+    static const bool enabled = flavor == "vanilla" || flavor == "gapps";
+    if (!enabled) return;
     if (!pathExists(base + "/" + kRestoreOldDir) && !pathExists(base + "/" + kRestoreMovingDir)) {
         return;
     }
