@@ -33,6 +33,7 @@
 #include <cutils/properties.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <private/android_filesystem_config.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -557,6 +558,47 @@ TEST_F(ServiceTest, CalculateCache) {
     EXPECT_TRUE(create_cache_path(buf, "/path/to/file.apk", "isa"));
     EXPECT_EQ("/data/dalvik-cache/isa/path@to@file.apk@classes.dex", std::string(buf));
 }
+TEST_F(ServiceTest, UntarAppDataExternal_OwnedByApp) {
+    system("rm -rf /data/local/tmp/media");
+    system("mkdir -p /data/local/tmp/media/0/Android/data /data/local/tmp/media/0/Android/obb");
+    auto cleanup = android::base::make_scope_guard([] {
+        system("rm -rf /data/local/tmp/media");
+        system("rm -f /data/local/tmp/external.tar");
+    });
+
+    // Back up as one app ID and restore as another, as after a reinstall.
+    mkdir("media/0/Android/data/com.example", 10000, 10000, 0700);
+    mkdir("media/0/Android/data/com.example/files", 10000, 10000, 0700);
+    touch("media/0/Android/data/com.example/files/save", 10000, 10000, 0600);
+    mkdir("media/0/Android/obb/com.example", 10000, 10000, 0700);
+    touch("media/0/Android/obb/com.example/main.obb", 10000, 10000, 0600);
+
+    ParcelFileDescriptor out(unique_fd(create("external.tar", 0, 0, 0600)));
+    ASSERT_BINDER_SUCCESS(service->tarAppData(testUuid, "com.example", kTestUserId,
+                                              InstalldNativeService::FLAG_STORAGE_EXTERNAL, out,
+                                              false));
+    system("rm -rf /data/local/tmp/media/0/Android/*/com.example");
+
+    ParcelFileDescriptor in(
+            unique_fd(::open(get_full_path("external.tar").c_str(), O_RDONLY | O_CLOEXEC)));
+    ASSERT_BINDER_SUCCESS(service->untarAppDataExternal(testUuid, "com.example", kTestUserId,
+                                                        kTestAppId, in));
+
+    for (const char* dir : {"media/0/Android/data/com.example",
+                            "media/0/Android/data/com.example/files"}) {
+        EXPECT_EQ(kTestAppUid, stat_uid(dir)) << dir;
+        EXPECT_EQ(AID_EXT_DATA_RW, stat_gid(dir)) << dir;
+        EXPECT_EQ(02770, stat_mode(dir)) << dir;
+    }
+    EXPECT_EQ(kTestAppUid, stat_uid("media/0/Android/data/com.example/files/save"));
+    EXPECT_EQ(AID_EXT_DATA_RW, stat_gid("media/0/Android/data/com.example/files/save"));
+    EXPECT_EQ(0660, stat_mode("media/0/Android/data/com.example/files/save"));
+    EXPECT_EQ(kTestAppUid, stat_uid("media/0/Android/obb/com.example"));
+    EXPECT_EQ(AID_EXT_OBB_RW, stat_gid("media/0/Android/obb/com.example"));
+    EXPECT_EQ(kTestAppUid, stat_uid("media/0/Android/obb/com.example/main.obb"));
+    EXPECT_EQ(AID_EXT_OBB_RW, stat_gid("media/0/Android/obb/com.example/main.obb"));
+}
+
 TEST_F(ServiceTest, GetAppSizeManualForMedia) {
     struct stat s;
 

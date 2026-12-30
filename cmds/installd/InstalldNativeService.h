@@ -107,7 +107,7 @@ public:
             const std::string& packageName, int32_t userId, int32_t storageFlags,
             const ::android::os::ParcelFileDescriptor& outFd, bool excludeCache);
     binder::Status untarAppDataExternal(const std::optional<std::string>& uuid,
-            const std::string& packageName, int32_t userId,
+            const std::string& packageName, int32_t userId, int32_t appId,
             const ::android::os::ParcelFileDescriptor& inFd);
     binder::Status untarAppData(const std::optional<std::string>& uuid,
             const std::string& packageName, int32_t userId, int32_t storageFlags,

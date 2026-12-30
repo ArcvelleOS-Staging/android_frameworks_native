@@ -2426,20 +2426,23 @@ static int tarReadEntryHeader(int fd, char hdr[kTarBlock], std::string* outPath)
     return 1;
 }
 
-static bool tarMkdirExternal(const std::string& path, uid_t mediaUid) {
-    if (mkdir(path.c_str(), 0771) != 0 && errno != EEXIST) return false;
+// Ownership and mode must match vold's PrepareAppDirFromRoot(): apps reach Android/data and
+// Android/obb directly, with their own uid.
+static bool tarMkdirExternal(const std::string& path, uid_t uid, gid_t gid) {
+    if (mkdir(path.c_str(), 0770) != 0 && errno != EEXIST) return false;
     unique_fd dir(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    return dir.get() >= 0 && fchown(dir.get(), mediaUid, mediaUid) == 0;
+    return dir.get() >= 0 && fchown(dir.get(), uid, gid) == 0 && fchmod(dir.get(), 02770) == 0;
 }
 
-static bool tarMkdirsExternal(const std::string& base, const std::string& rel, uid_t mediaUid) {
-    if (!tarMkdirExternal(base, mediaUid)) return false;
+static bool tarMkdirsExternal(const std::string& base, const std::string& rel, uid_t uid,
+                              gid_t gid) {
+    if (!tarMkdirExternal(base, uid, gid)) return false;
     std::string cur = base;
     for (const auto& seg : android::base::Split(rel, "/")) {
         if (seg.empty()) continue;
         cur += "/";
         cur += seg;
-        if (!tarMkdirExternal(cur, mediaUid)) {
+        if (!tarMkdirExternal(cur, uid, gid)) {
             PLOG(WARNING) << "tarMkdirsExternal: mkdir failed for " << cur;
             return false;
         }
@@ -2449,27 +2452,36 @@ static bool tarMkdirsExternal(const std::string& base, const std::string& rel, u
 
 binder::Status InstalldNativeService::untarAppDataExternal(
         const std::optional<std::string>& uuid, const std::string& packageName,
-        int32_t userId, const ::android::os::ParcelFileDescriptor& inFd) {
+        int32_t userId, int32_t appId, const ::android::os::ParcelFileDescriptor& inFd) {
     ENFORCE_UID(AID_SYSTEM);
     ENFORCE_VALID_USER(userId);
     CHECK_ARGUMENT_UUID(uuid);
     CHECK_ARGUMENT_PACKAGE_NAME(packageName);
+    CHECK_ARGUMENT_APP_ID(appId);
 
     const int fd = inFd.get();
     if (fd < 0) {
         return error("untarAppDataExternal received an invalid input fd");
     }
 
-    std::string dataRoot, obbRoot, mediaRoot;
-    uid_t mediaUid;
+    const uid_t uid = multiuser_get_uid(userId, appId);
+    struct ExternalRoot {
+        std::string path;
+        gid_t gid;
+        long projectIdStart;
+        bool prepared;
+    };
+    std::unordered_map<std::string, ExternalRoot> roots;
     {
         LOCK_PACKAGE_USER();
         const char* uuid_ = uuid ? uuid->c_str() : nullptr;
         const char* pkg = packageName.c_str();
-        dataRoot  = create_data_media_package_path(uuid_, userId, "data",  pkg);
-        obbRoot   = create_data_media_package_path(uuid_, userId, "obb",   pkg);
-        mediaRoot = create_data_media_package_path(uuid_, userId, "media", pkg);
-        mediaUid  = multiuser_get_uid(userId, AID_MEDIA_RW);
+        roots["data"] = {create_data_media_package_path(uuid_, userId, "data", pkg),
+                         AID_EXT_DATA_RW, PROJECT_ID_EXT_DATA_START, false};
+        roots["obb"] = {create_data_media_package_path(uuid_, userId, "obb", pkg),
+                        AID_EXT_OBB_RW, PROJECT_ID_EXT_OBB_START, false};
+        roots["media"] = {create_data_media_package_path(uuid_, userId, "media", pkg),
+                          AID_MEDIA_RW, PROJECT_ID_EXT_DATA_START, false};
     }
 
     std::vector<char> ioBuf(65536);
@@ -2508,12 +2520,23 @@ binder::Status InstalldNativeService::untarAppDataExternal(
         }
 
         const auto segs = android::base::Split(clean, "/");
-        const std::string& top = segs[0];
-        std::string root;
-        if      (top == "data")  { root = dataRoot;  }
-        else if (top == "obb")   { root = obbRoot;   }
-        else if (top == "media") { root = mediaRoot; }
-        else { return error("untarAppDataExternal: invalid external data root"); }
+        const auto it = roots.find(segs[0]);
+        if (it == roots.end()) {
+            return error("untarAppDataExternal: invalid external data root");
+        }
+        const std::string& root = it->second.path;
+        const gid_t gid = it->second.gid;
+        if (!it->second.prepared) {
+            if (!tarMkdirExternal(root, uid, gid)) {
+                return error("untarAppDataExternal: cannot create " + root);
+            }
+            // Only storage accounting depends on this, so keep restoring without it.
+            if (set_quota_project_id(root, get_project_id(uid, it->second.projectIdStart),
+                                     true) != 0) {
+                LOG(WARNING) << "untarAppDataExternal: no project ID set on " << root;
+            }
+            it->second.prepared = true;
+        }
 
         std::string rest;
         for (size_t i = 1; i < segs.size(); i++) {
@@ -2528,22 +2551,15 @@ binder::Status InstalldNativeService::untarAppDataExternal(
         }
 
         if (type == '5') {
-            if (!tarMkdirsExternal(root, rest, mediaUid)) {
+            if (!tarMkdirsExternal(root, rest, uid, gid)) {
                 return error(StringPrintf("untarAppDataExternal: mkdir failed for %s",
                         dest.c_str()));
             }
         } else if (type == '0' || type == '\0') {
-            if (!rest.empty()) {
-                const size_t slash = rest.find_last_of('/');
-                if (slash != std::string::npos) {
-                    if (!tarMkdirsExternal(root, rest.substr(0, slash), mediaUid)) {
-                        return error("untarAppDataExternal: cannot create parent of " + dest);
-                    }
-                } else {
-                    if (!tarMkdirExternal(root, mediaUid)) {
-                        return error("untarAppDataExternal: cannot create " + root);
-                    }
-                }
+            const size_t slash = rest.find_last_of('/');
+            if (slash != std::string::npos &&
+                    !tarMkdirsExternal(root, rest.substr(0, slash), uid, gid)) {
+                return error("untarAppDataExternal: cannot create parent of " + dest);
             }
             const std::string temp = dest.substr(0, dest.rfind('/') + 1) + kRestoreTempFile;
             unlink(temp.c_str());
@@ -2574,7 +2590,7 @@ binder::Status InstalldNativeService::untarAppDataExternal(
             if (!tarDrain(fd, padded - size)) {
                 return error("untarAppDataExternal: truncated archive after file body");
             }
-            if (fchown(out.get(), mediaUid, mediaUid) != 0 || fchmod(out.get(), 0660) != 0) {
+            if (fchown(out.get(), uid, gid) != 0 || fchmod(out.get(), 0660) != 0) {
                 return error("untarAppDataExternal: cannot set ownership or mode for " + dest);
             }
             if (rename(temp.c_str(), dest.c_str()) != 0) {

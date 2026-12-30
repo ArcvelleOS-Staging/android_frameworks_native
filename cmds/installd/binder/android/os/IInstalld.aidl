@@ -226,7 +226,7 @@ interface IInstalld {
     void tarAppData(@nullable @utf8InCpp String uuid, in @utf8InCpp String packageName,
             int userId, int storageFlags, in ParcelFileDescriptor outFd, boolean excludeCache);
     void untarAppDataExternal(@nullable @utf8InCpp String uuid, in @utf8InCpp String packageName,
-            int userId, in ParcelFileDescriptor inFd);
+            int userId, int appId, in ParcelFileDescriptor inFd);
     void untarAppData(@nullable @utf8InCpp String uuid, in @utf8InCpp String packageName,
             int userId, int storageFlags, int appId, @utf8InCpp String seInfo,
             in ParcelFileDescriptor inFd);
